@@ -1,0 +1,6 @@
+{
+  "name": "My Cloud",
+  "description": "Personal Telegram-backed cloud storage manager with encrypted local index, multi-file uploads, large file splitting, media players, ZIP tools, and PDF reader.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
