@@ -4,21 +4,16 @@ import android.app.Application
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.MyCloudApplication
 import com.example.data.local.CloudFileEntity
-import com.example.data.local.CloudIndexRepository
 import com.example.data.local.FileCategory
-import com.example.data.local.MyCloudDatabase
 import com.example.data.local.SplitPartInfo
+import com.example.data.local.TransferLiveMetrics
 import com.example.data.local.TransferTaskEntity
 import com.example.data.local.UploadDestination
-import com.example.data.prefs.AppPreferencesRepository
-import com.example.data.prefs.UserSettings
-import com.example.data.security.SecureVaultStore
 import com.example.data.telegram.TelegramAuthState
-import com.example.data.telegram.TelegramClientManager
 import com.example.data.telegram.TelegramConnectionState
 import com.example.data.telegram.TelegramUserInfo
-import com.example.domain.CloudTransferEngine
 import com.example.domain.DuplicateGroup
 import com.example.domain.ZipAndFileTools
 import com.example.domain.ZipPreviewEntry
@@ -57,23 +52,26 @@ data class FilesFilterState(
 
 class MyCloudViewModel(application: Application) : AndroidViewModel(application) {
 
-    private val secureVault = SecureVaultStore(application)
-    private val preferences = AppPreferencesRepository(application)
-    private val database = MyCloudDatabase.getInstance(application)
-    private val indexRepo = CloudIndexRepository(database.cloudFileDao(), database.transferTaskDao())
-    private val telegramClient = TelegramClientManager(application, secureVault, preferences, indexRepo)
-    private val transferEngine = CloudTransferEngine(application, telegramClient, indexRepo, preferences)
+    private val app: MyCloudApplication
+        get() = getApplication()
+
+    private val secureVault get() = app.secureVault
+    private val preferences get() = app.preferences
+    private val indexRepo get() = app.indexRepo
+    private val telegramClient get() = app.telegramClient
+    private val transferEngine get() = app.transferEngine
 
     val authState: StateFlow<TelegramAuthState> = telegramClient.authState
     val authError: StateFlow<String?> = telegramClient.authError
     val connectionState: StateFlow<TelegramConnectionState> = telegramClient.connectionState
     val currentUser: StateFlow<TelegramUserInfo?> = telegramClient.currentUser
     val floodWaitSeconds: StateFlow<Int> = telegramClient.floodWaitSeconds
+    val liveMetrics: StateFlow<Map<String, TransferLiveMetrics>> = transferEngine.liveMetrics
 
-    val settings: StateFlow<UserSettings> = preferences.settingsFlow.stateIn(
+    val settings: StateFlow<com.example.data.prefs.UserSettings> = preferences.settingsFlow.stateIn(
         viewModelScope,
         SharingStarted.WhileSubscribed(5000),
-        UserSettings()
+        com.example.data.prefs.UserSettings()
     )
 
     val allFiles: StateFlow<List<CloudFileEntity>> = indexRepo.allFiles.stateIn(
@@ -151,11 +149,13 @@ class MyCloudViewModel(application: Application) : AndroidViewModel(application)
     private val _pendingDeleteFile = MutableStateFlow<CloudFileEntity?>(null)
     val pendingDeleteFile: StateFlow<CloudFileEntity?> = _pendingDeleteFile.asStateFlow()
 
+    private val _pendingCancelTransfer = MutableStateFlow<TransferTaskEntity?>(null)
+    val pendingCancelTransfer: StateFlow<TransferTaskEntity?> = _pendingCancelTransfer.asStateFlow()
+
     private val _duplicateGroups = MutableStateFlow<List<DuplicateGroup>?>(null)
     val duplicateGroups: StateFlow<List<DuplicateGroup>?> = _duplicateGroups.asStateFlow()
 
     init {
-        telegramClient.bootstrap()
         viewModelScope.launch {
             val s = preferences.settingsFlow.first()
             if (s.pinEnabled && secureVault.hasPin()) {
@@ -269,7 +269,20 @@ class MyCloudViewModel(application: Application) : AndroidViewModel(application)
 
     fun pauseTransfer(taskId: String) = transferEngine.pauseTransfer(taskId)
     fun resumeTransfer(task: TransferTaskEntity) = transferEngine.resumeOrRetryTransfer(task)
-    fun cancelTransfer(taskId: String) = transferEngine.cancelTransfer(taskId)
+
+    fun requestCancelTransfer(task: TransferTaskEntity) {
+        _pendingCancelTransfer.value = task
+    }
+
+    fun dismissCancelTransferDialog() {
+        _pendingCancelTransfer.value = null
+    }
+
+    fun confirmCancelTransfer(task: TransferTaskEntity) {
+        _pendingCancelTransfer.value = null
+        transferEngine.cancelTransfer(task.id)
+    }
+
     fun clearTransferHistory() {
         viewModelScope.launch { indexRepo.clearCompletedTransfers() }
     }

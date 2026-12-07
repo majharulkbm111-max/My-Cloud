@@ -57,6 +57,13 @@ data class TelegramUserInfo(
     val avatarPath: String? = null,
 )
 
+class TransferAbortException(
+    val isPaused: Boolean,
+    val isCancelled: Boolean,
+    val transferredBytes: Long = 0L,
+    val partialPath: String? = null,
+) : Exception(if (isPaused) "Transfer paused" else "Transfer cancelled")
+
 class TelegramClientManager(
     private val context: Context,
     private val secureVault: SecureVaultStore,
@@ -68,6 +75,7 @@ class TelegramClientManager(
         private const val TAG = "TelegramClientManager"
         private const val CLOUD_CHANNEL_TITLE = "MyCloud Storage"
         private const val SPLIT_MANIFEST_MARKER = "MYCLOUD_SPLIT_V1:"
+        private const val META_MARKER = "MYCLOUD_META:"
 
         @Volatile
         private var nativeLoaded = false
@@ -262,27 +270,27 @@ class TelegramClientManager(
 
     suspend fun submitPhoneNumber(phone: String): Result<Unit> {
         _authError.value = null
-        return sendWithFloodWait(TdApi.SetAuthenticationPhoneNumber(phone.trim(), null))
+        return sendWithRetry(TdApi.SetAuthenticationPhoneNumber(phone.trim(), null))
             .map { }
             .onFailure { _authError.value = it.message }
     }
 
     suspend fun submitAuthCode(code: String): Result<Unit> {
         _authError.value = null
-        return sendWithFloodWait(TdApi.CheckAuthenticationCode(code.trim()))
+        return sendWithRetry(TdApi.CheckAuthenticationCode(code.trim()))
             .map { }
             .onFailure { _authError.value = it.message }
     }
 
     suspend fun submitTwoFactorPassword(password: String): Result<Unit> {
         _authError.value = null
-        return sendWithFloodWait(TdApi.CheckAuthenticationPassword(password))
+        return sendWithRetry(TdApi.CheckAuthenticationPassword(password))
             .map { }
             .onFailure { _authError.value = it.message }
     }
 
     suspend fun logout(): Result<Unit> {
-        val result = sendWithFloodWait(TdApi.LogOut())
+        val result = sendWithRetry(TdApi.LogOut())
         _currentUser.value = null
         _myCloudChannelId.value = 0L
         _savedMessagesChatId.value = 0L
@@ -291,7 +299,7 @@ class TelegramClientManager(
     }
 
     suspend fun refreshProfileAndStorageChats() {
-        val meResult = sendWithFloodWait(TdApi.GetMe())
+        val meResult = sendWithRetry(TdApi.GetMe())
         val me = meResult.getOrNull() as? TdApi.User ?: return
 
         val username = me.usernames?.activeUsernames?.firstOrNull()?.let { "@$it" }
@@ -306,23 +314,19 @@ class TelegramClientManager(
             phoneNumber = me.phoneNumber,
         )
 
-        // Ensure Saved Messages chat exists
-        val savedChat = sendWithFloodWait(TdApi.CreatePrivateChat(me.id, false)).getOrNull() as? TdApi.Chat
+        val savedChat = sendWithRetry(TdApi.CreatePrivateChat(me.id, false)).getOrNull() as? TdApi.Chat
         if (savedChat != null) {
             _savedMessagesChatId.value = savedChat.id
         }
 
-        // Ensure "MyCloud Storage" private channel exists
         ensureMyCloudChannel()
-
-        // Sync recent history into Room index
         syncStorageChannels()
     }
 
     private suspend fun ensureMyCloudChannel() {
         val savedId = preferences.settingsFlow.first().myCloudChannelId
         if (savedId != 0L) {
-            val chatRes = sendWithFloodWait(TdApi.GetChat(savedId))
+            val chatRes = sendWithRetry(TdApi.GetChat(savedId))
             val existing = chatRes.getOrNull() as? TdApi.Chat
             if (existing != null) {
                 _myCloudChannelId.value = existing.id
@@ -330,12 +334,11 @@ class TelegramClientManager(
             }
         }
 
-        // Load chat list and search for existing "MyCloud Storage"
-        sendWithFloodWait(TdApi.LoadChats(TdApi.ChatListMain(), 50))
-        val chatsRes = sendWithFloodWait(TdApi.GetChats(TdApi.ChatListMain(), 100)).getOrNull() as? TdApi.Chats
+        sendWithRetry(TdApi.LoadChats(TdApi.ChatListMain(), 50))
+        val chatsRes = sendWithRetry(TdApi.GetChats(TdApi.ChatListMain(), 100)).getOrNull() as? TdApi.Chats
         if (chatsRes != null) {
             for (chatId in chatsRes.chatIds) {
-                val chat = sendWithFloodWait(TdApi.GetChat(chatId)).getOrNull() as? TdApi.Chat
+                val chat = sendWithRetry(TdApi.GetChat(chatId)).getOrNull() as? TdApi.Chat
                 if (chat != null && chat.title.equals(CLOUD_CHANNEL_TITLE, ignoreCase = true) &&
                     chat.type is TdApi.ChatTypeSupergroup && (chat.type as TdApi.ChatTypeSupergroup).isChannel
                 ) {
@@ -346,8 +349,7 @@ class TelegramClientManager(
             }
         }
 
-        // Create private channel "MyCloud Storage"
-        val created = sendWithFloodWait(
+        val created = sendWithRetry(
             TdApi.CreateNewSupergroupChat(
                 CLOUD_CHANNEL_TITLE,
                 false,
@@ -385,7 +387,7 @@ class TelegramClientManager(
         val collected = mutableListOf<CloudFileEntity>()
 
         for (page in 0 until 5) {
-            val history = sendWithFloodWait(
+            val history = sendWithRetry(
                 TdApi.GetChatHistory(chatId, fromMsgId, 0, 50, false)
             ).getOrNull() as? TdApi.Messages ?: break
 
@@ -402,7 +404,6 @@ class TelegramClientManager(
         }
 
         if (collected.isNotEmpty()) {
-            // Preserve existing local favorite/playback flags when syncing
             val existingMap = indexRepo.getAllFilesOnce().associateBy { it.id }
             val merged = collected.map { fresh ->
                 val prev = existingMap[fresh.id]
@@ -439,109 +440,311 @@ class TelegramClientManager(
         caption: String,
         sha256: String,
         onProgress: (uploadedBytes: Long, totalBytes: Long) -> Unit,
-        isPausedOrCancelled: () -> Boolean,
+        onAbortSignal: ((() -> Unit) -> Unit)? = null,
+        onStatusDetail: ((String) -> Unit)? = null,
+        isPaused: () -> Boolean,
+        isCancelled: () -> Boolean,
     ): Result<TdApi.Message> {
-        val inputFile = TdApi.InputFileLocal(localFilePath)
-        val formattedCaption = TdApi.FormattedText(caption, emptyArray())
-        val content: TdApi.InputMessageContent = TdApi.InputMessageDocument(
-            inputFile,
-            null,
-            false,
-            formattedCaption
-        )
+        var attempt = 0
+        val maxAttempts = 5
+        var backoffMs = 2000L
 
-        val sentResult = sendWithFloodWait(
-            TdApi.SendMessage(chatId, null, null, null, null, content)
-        )
-        val initialMessage = sentResult.getOrElse { return Result.failure(it) } as? TdApi.Message
-            ?: return Result.failure(IllegalStateException("Unexpected SendMessage response"))
+        while (true) {
+            if (isPaused() || isCancelled()) {
+                return Result.failure(TransferAbortException(isPaused(), isCancelled()))
+            }
 
-        val tdFile = extractTdFile(initialMessage) ?: return Result.success(initialMessage)
-        if (tdFile.remote?.isUploadingCompleted == true) {
-            onProgress(tdFile.size, tdFile.size)
-            return Result.success(initialMessage)
-        }
-
-        val completion = CompletableDeferred<Result<TdApi.Message>>()
-        activeFileWaiters[tdFile.id] = { updatedFile ->
-            val total = updatedFile.expectedSize.coerceAtLeast(updatedFile.size).coerceAtLeast(1L)
-            val uploaded = updatedFile.remote?.uploadedSize ?: 0L
-            onProgress(uploaded, total)
-            if (updatedFile.remote?.isUploadingCompleted == true) {
-                activeFileWaiters.remove(tdFile.id)
-                completion.complete(Result.success(initialMessage))
-            } else if (isPausedOrCancelled()) {
-                activeFileWaiters.remove(tdFile.id)
-                scope.launch {
-                    sendRaw(TdApi.DeleteMessages(chatId, longArrayOf(initialMessage.id), true))
+            if (_connectionState.value == TelegramConnectionState.WAITING_FOR_NETWORK) {
+                onStatusDetail?.invoke("Waiting for network...")
+                while (_connectionState.value == TelegramConnectionState.WAITING_FOR_NETWORK) {
+                    if (isPaused() || isCancelled()) {
+                        return Result.failure(TransferAbortException(isPaused(), isCancelled()))
+                    }
+                    delay(400)
                 }
-                completion.complete(Result.failure(InterruptedException("Transfer paused or cancelled")))
             }
-        }
 
-        // Periodically check pause/cancel while awaiting upload completion
-        while (!completion.isCompleted) {
-            if (isPausedOrCancelled()) {
-                activeFileWaiters.remove(tdFile.id)
-                sendRaw(TdApi.DeleteMessages(chatId, longArrayOf(initialMessage.id), true))
-                return Result.failure(InterruptedException("Transfer paused or cancelled"))
+            val inputFile = TdApi.InputFileLocal(localFilePath)
+            val metaCaption = if (caption.startsWith(SPLIT_MANIFEST_MARKER) || caption.startsWith("MYCLOUD_PART:")) {
+                caption
+            } else {
+                val metaJson = JSONObject().apply {
+                    put("name", displayFileName)
+                    put("sha256", sha256)
+                }.toString()
+                "$META_MARKER$metaJson"
             }
-            delay(250)
+            val formattedCaption = TdApi.FormattedText(metaCaption, emptyArray())
+            val content: TdApi.InputMessageContent = TdApi.InputMessageDocument(
+                inputFile,
+                null,
+                false,
+                formattedCaption
+            )
+
+            val sentResult = sendWithRetry(
+                function = TdApi.SendMessage(chatId, null, null, null, null, content),
+                isAborted = { isPaused() || isCancelled() },
+                onFloodWaitCountdown = { sec -> onStatusDetail?.invoke("FloodWait: retrying in ${sec}s") }
+            )
+
+            val initialMessage = sentResult.getOrElse { err ->
+                if (err is TransferAbortException) return Result.failure(err)
+                if (isRetryableNetworkError(err) && attempt < maxAttempts) {
+                    attempt++
+                    onStatusDetail?.invoke("Network drop, retrying in ${backoffMs / 1000}s...")
+                    if (!waitWithAbortCheck(backoffMs) { isPaused() || isCancelled() }) {
+                        return Result.failure(TransferAbortException(isPaused(), isCancelled()))
+                    }
+                    backoffMs = (backoffMs * 2).coerceAtMost(32_000L)
+                    continue
+                }
+                return Result.failure(err)
+            } as? TdApi.Message ?: return Result.failure(IllegalStateException("Unexpected SendMessage response"))
+
+            val tdFile = extractTdFile(initialMessage) ?: return Result.success(initialMessage)
+            if (tdFile.remote?.isUploadingCompleted == true) {
+                onProgress(tdFile.size, tdFile.size)
+                return Result.success(initialMessage)
+            }
+
+            val completion = CompletableDeferred<Result<TdApi.Message>>()
+            var lastUploaded = tdFile.remote?.uploadedSize ?: 0L
+
+            val abortNow = {
+                activeFileWaiters.remove(tdFile.id)
+                client?.send(TdApi.DeleteMessages(chatId, longArrayOf(initialMessage.id), true)) {}
+                if (!completion.isCompleted) {
+                    completion.complete(
+                        Result.failure(
+                            TransferAbortException(
+                                isPaused = isPaused(),
+                                isCancelled = isCancelled(),
+                                transferredBytes = lastUploaded,
+                            )
+                        )
+                    )
+                }
+            }
+            onAbortSignal?.invoke(abortNow)
+
+            activeFileWaiters[tdFile.id] = { updatedFile ->
+                val total = updatedFile.expectedSize.coerceAtLeast(updatedFile.size).coerceAtLeast(1L)
+                val uploaded = updatedFile.remote?.uploadedSize ?: 0L
+                lastUploaded = uploaded
+                onProgress(uploaded, total)
+                if (updatedFile.remote?.isUploadingCompleted == true) {
+                    activeFileWaiters.remove(tdFile.id)
+                    completion.complete(Result.success(initialMessage))
+                } else if (isPaused() || isCancelled()) {
+                    abortNow()
+                }
+            }
+
+            while (!completion.isCompleted) {
+                if (isPaused() || isCancelled()) {
+                    abortNow()
+                    break
+                }
+                delay(150)
+            }
+
+            val result = completion.await()
+            val err = result.exceptionOrNull()
+            if (err != null && err !is TransferAbortException && isRetryableNetworkError(err) && attempt < maxAttempts) {
+                attempt++
+                onStatusDetail?.invoke("Connection lost, retrying in ${backoffMs / 1000}s...")
+                if (!waitWithAbortCheck(backoffMs) { isPaused() || isCancelled() }) {
+                    return Result.failure(TransferAbortException(isPaused(), isCancelled(), lastUploaded))
+                }
+                backoffMs = (backoffMs * 2).coerceAtMost(32_000L)
+                continue
+            }
+            return result
         }
-        return completion.await()
     }
 
     suspend fun downloadFileToLocal(
         tdFileId: Int,
+        remoteFileId: String = "",
+        savedOffsetBytes: Long = 0L,
+        onFileResolved: (resolvedTdFileId: Int, remoteId: String, partialPath: String?) -> Unit = { _, _, _ -> },
         onProgress: (downloadedBytes: Long, totalBytes: Long) -> Unit,
-        isPausedOrCancelled: () -> Boolean,
+        onAbortSignal: ((() -> Unit) -> Unit)? = null,
+        onStatusDetail: ((String) -> Unit)? = null,
+        isPaused: () -> Boolean,
+        isCancelled: () -> Boolean,
     ): Result<String> {
-        if (tdFileId == 0) return Result.failure(IllegalArgumentException("Missing Telegram file ID"))
-
-        // Check if already downloaded
-        val currentFile = sendWithFloodWait(TdApi.GetFile(tdFileId)).getOrNull() as? TdApi.File
-        if (currentFile?.local?.isDownloadingCompleted == true &&
-            currentFile.local.path.isNotBlank() &&
-            File(currentFile.local.path).exists()
-        ) {
-            onProgress(currentFile.size, currentFile.size)
-            return Result.success(currentFile.local.path)
+        if (tdFileId == 0 && remoteFileId.isBlank()) {
+            return Result.failure(IllegalArgumentException("Missing Telegram file ID"))
         }
 
-        val completion = CompletableDeferred<Result<String>>()
-        activeFileWaiters[tdFileId] = { file ->
-            val total = file.expectedSize.coerceAtLeast(file.size).coerceAtLeast(1L)
-            onProgress(file.local.downloadedSize, total)
-            if (file.local.isDownloadingCompleted && file.local.path.isNotBlank()) {
-                activeFileWaiters.remove(tdFileId)
-                completion.complete(Result.success(file.local.path))
+        var attempt = 0
+        val maxAttempts = 5
+        var backoffMs = 2000L
+        var lastKnownOffset = savedOffsetBytes
+
+        while (true) {
+            if (isPaused() || isCancelled()) {
+                return Result.failure(TransferAbortException(isPaused(), isCancelled(), lastKnownOffset))
             }
-        }
 
-        val dlRes = sendWithFloodWait(TdApi.DownloadFile(tdFileId, 32, 0L, 0L, false))
-        if (dlRes.isFailure) {
-            activeFileWaiters.remove(tdFileId)
-            return Result.failure(dlRes.exceptionOrNull() ?: IllegalStateException("Download failed"))
-        }
-
-        while (!completion.isCompleted) {
-            if (isPausedOrCancelled()) {
-                activeFileWaiters.remove(tdFileId)
-                sendRaw(TdApi.CancelDownloadFile(tdFileId, false))
-                return Result.failure(InterruptedException("Download paused or cancelled"))
+            if (_connectionState.value == TelegramConnectionState.WAITING_FOR_NETWORK) {
+                onStatusDetail?.invoke("Waiting for network...")
+                while (_connectionState.value == TelegramConnectionState.WAITING_FOR_NETWORK) {
+                    if (isPaused() || isCancelled()) {
+                        return Result.failure(TransferAbortException(isPaused(), isCancelled(), lastKnownOffset))
+                    }
+                    delay(400)
+                }
             }
-            delay(250)
+
+            // Resolve TdApi.File by tdFileId first, then fallback to GetRemoteFile (for app restart recovery)
+            val resolvedFile = resolveTdFile(tdFileId, remoteFileId, isAborted = { isPaused() || isCancelled() })
+                .getOrElse { err ->
+                    if (err is TransferAbortException) return Result.failure(err)
+                    if (isRetryableNetworkError(err) && attempt < maxAttempts) {
+                        attempt++
+                        onStatusDetail?.invoke("Network error, retrying in ${backoffMs / 1000}s...")
+                        if (!waitWithAbortCheck(backoffMs) { isPaused() || isCancelled() }) {
+                            return Result.failure(TransferAbortException(isPaused(), isCancelled(), lastKnownOffset))
+                        }
+                        backoffMs = (backoffMs * 2).coerceAtMost(32_000L)
+                        continue
+                    }
+                    return Result.failure(err)
+                }
+
+            val activeFileId = resolvedFile.id
+            val resolvedRemoteId = resolvedFile.remote?.id.orEmpty().ifBlank { remoteFileId }
+            var lastPartialPath = resolvedFile.local?.path?.takeIf { it.isNotBlank() }
+            onFileResolved(activeFileId, resolvedRemoteId, lastPartialPath)
+
+            if (resolvedFile.local?.isDownloadingCompleted == true &&
+                lastPartialPath != null &&
+                File(lastPartialPath).exists()
+            ) {
+                val finalTotal = resolvedFile.expectedSize.coerceAtLeast(resolvedFile.size)
+                onProgress(finalTotal, finalTotal)
+                return Result.success(lastPartialPath)
+            }
+
+            // Determine resume offset without restarting from 0
+            val prefixBytes = resolvedFile.local?.downloadedPrefixSize ?: 0L
+            lastKnownOffset = maxOf(lastKnownOffset, prefixBytes)
+            val requestOffset = if (prefixBytes > 0L) prefixBytes else lastKnownOffset
+
+            val completion = CompletableDeferred<Result<String>>()
+
+            val abortNow: () -> Unit = {
+                activeFileWaiters.remove(activeFileId)
+                // Immediately abort TDLib's active MTProto chunk loop while keeping partial bytes
+                client?.send(TdApi.CancelDownloadFile(activeFileId, false)) {}
+                if (!completion.isCompleted) {
+                    completion.complete(
+                        Result.failure(
+                            TransferAbortException(
+                                isPaused = isPaused(),
+                                isCancelled = isCancelled(),
+                                transferredBytes = lastKnownOffset,
+                                partialPath = lastPartialPath,
+                            )
+                        )
+                    )
+                }
+            }
+            onAbortSignal?.invoke(abortNow)
+
+            activeFileWaiters[activeFileId] = { file ->
+                val total = file.expectedSize.coerceAtLeast(file.size).coerceAtLeast(1L)
+                val reported = maxOf(file.local.downloadedSize, file.local.downloadedPrefixSize, lastKnownOffset)
+                lastKnownOffset = reported
+                if (file.local.path.isNotBlank()) lastPartialPath = file.local.path
+                onProgress(reported.coerceAtMost(total), total)
+                if (file.local.isDownloadingCompleted && file.local.path.isNotBlank()) {
+                    activeFileWaiters.remove(activeFileId)
+                    completion.complete(Result.success(file.local.path))
+                } else if (isPaused() || isCancelled()) {
+                    abortNow()
+                }
+            }
+
+            val dlRes = sendWithRetry(
+                function = TdApi.DownloadFile(activeFileId, 32, requestOffset, 0L, false),
+                isAborted = { isPaused() || isCancelled() },
+                onFloodWaitCountdown = { sec -> onStatusDetail?.invoke("FloodWait: retrying in ${sec}s") }
+            )
+            if (dlRes.isFailure) {
+                activeFileWaiters.remove(activeFileId)
+                val err = dlRes.exceptionOrNull()
+                if (err is TransferAbortException) return Result.failure(err)
+                if (err != null && isRetryableNetworkError(err) && attempt < maxAttempts) {
+                    attempt++
+                    onStatusDetail?.invoke("Network drop, retrying in ${backoffMs / 1000}s...")
+                    if (!waitWithAbortCheck(backoffMs) { isPaused() || isCancelled() }) {
+                        return Result.failure(TransferAbortException(isPaused(), isCancelled(), lastKnownOffset, lastPartialPath))
+                    }
+                    backoffMs = (backoffMs * 2).coerceAtMost(32_000L)
+                    continue
+                }
+                return Result.failure(err ?: IllegalStateException("Download failed"))
+            }
+
+            while (!completion.isCompleted) {
+                if (isPaused() || isCancelled()) {
+                    abortNow()
+                    break
+                }
+                delay(150)
+            }
+
+            val result = completion.await()
+            val err = result.exceptionOrNull()
+            if (err != null && err !is TransferAbortException && isRetryableNetworkError(err) && attempt < maxAttempts) {
+                attempt++
+                onStatusDetail?.invoke("Network drop, retrying in ${backoffMs / 1000}s...")
+                if (!waitWithAbortCheck(backoffMs) { isPaused() || isCancelled() }) {
+                    return Result.failure(TransferAbortException(isPaused(), isCancelled(), lastKnownOffset, lastPartialPath))
+                }
+                backoffMs = (backoffMs * 2).coerceAtMost(32_000L)
+                continue
+            }
+            return result
         }
-        return completion.await()
+    }
+
+    private suspend fun resolveTdFile(
+        tdFileId: Int,
+        remoteFileId: String,
+        isAborted: () -> Boolean,
+    ): Result<TdApi.File> {
+        if (tdFileId != 0) {
+            val res = sendWithRetry(TdApi.GetFile(tdFileId), isAborted = isAborted)
+            val file = res.getOrNull() as? TdApi.File
+            if (file != null) return Result.success(file)
+        }
+        if (remoteFileId.isNotBlank()) {
+            val res = sendWithRetry(TdApi.GetRemoteFile(remoteFileId, null), isAborted = isAborted)
+            val file = res.getOrNull() as? TdApi.File
+            if (file != null) return Result.success(file)
+            return Result.failure(res.exceptionOrNull() ?: IllegalStateException("Could not resolve remote file"))
+        }
+        return Result.failure(IllegalArgumentException("Unable to resolve Telegram file"))
+    }
+
+    suspend fun deleteTdFileCache(tdFileId: Int) {
+        if (tdFileId != 0) {
+            runCatching { sendRaw(TdApi.DeleteFile(tdFileId)) }
+        }
     }
 
     suspend fun verifyMessageExists(chatId: Long, messageId: Long): Boolean {
-        val result = sendWithFloodWait(TdApi.GetMessage(chatId, messageId))
+        val result = sendWithRetry(TdApi.GetMessage(chatId, messageId))
         return result.isSuccess && result.getOrNull() is TdApi.Message
     }
 
     suspend fun deleteCloudMessage(chatId: Long, messageId: Long): Result<Unit> {
-        return sendWithFloodWait(TdApi.DeleteMessages(chatId, longArrayOf(messageId), true)).map { }
+        return sendWithRetry(TdApi.DeleteMessages(chatId, longArrayOf(messageId), true)).map { }
     }
 
     private fun parseMessageToCloudFile(
@@ -559,7 +762,6 @@ class TelegramClientManager(
             is TdApi.MessageDocument -> {
                 val doc = content.document
                 val captionText = content.caption?.text.orEmpty()
-                // Skip raw split chunk parts so the list shows only the unified split archive entry
                 if (captionText.startsWith("MYCLOUD_PART:") && doc.fileName.contains(".mcpart")) {
                     return null
                 }
@@ -568,19 +770,30 @@ class TelegramClientManager(
                     val parsed = parseSplitManifestCaption(jsonStr, msg, dest, doc.document)
                     if (parsed != null) return parsed
                 }
+                var originalName = doc.fileName
+                var sha = ""
+                if (captionText.startsWith(META_MARKER)) {
+                    runCatching {
+                        val obj = JSONObject(captionText.removePrefix(META_MARKER))
+                        val metaName = obj.optString("name", "")
+                        if (metaName.isNotBlank()) originalName = metaName
+                        sha = obj.optString("sha256", "")
+                    }
+                }
                 CloudFileEntity(
                     id = "${msg.chatId}_${msg.id}",
                     messageId = msg.id,
                     chatId = msg.chatId,
                     destination = dest.name,
-                    name = doc.fileName.ifBlank { "document_${msg.id}" },
+                    name = originalName.ifBlank { "document_${msg.id}" },
                     size = doc.document.expectedSize.coerceAtLeast(doc.document.size),
                     mimeType = doc.mimeType.ifBlank { "application/octet-stream" },
-                    category = FileCategory.classify(doc.fileName, doc.mimeType).name,
+                    category = FileCategory.classify(originalName, doc.mimeType).name,
                     dateEpochMillis = dateMillis,
                     tdFileId = doc.document.id,
                     remoteFileId = doc.document.remote?.id.orEmpty(),
                     localPath = doc.document.local?.path?.takeIf { it.isNotBlank() && File(it).exists() },
+                    sha256 = sha,
                 )
             }
 
@@ -702,19 +915,38 @@ class TelegramClientManager(
         else -> null
     }
 
-    private suspend fun <T : TdApi.Object> sendWithFloodWait(function: TdApi.Function<T>): Result<TdApi.Object> {
+    private suspend fun <T : TdApi.Object> sendWithRetry(
+        function: TdApi.Function<T>,
+        isAborted: () -> Boolean = { false },
+        onFloodWaitCountdown: ((Int) -> Unit)? = null,
+    ): Result<TdApi.Object> {
         var attempts = 0
-        while (attempts < 3) {
+        var backoffMs = 1500L
+        while (attempts < 5) {
+            if (isAborted()) {
+                return Result.failure(TransferAbortException(isPaused = true, isCancelled = false))
+            }
             val res = sendRaw(function)
             if (res.isSuccess) return res
-            val err = res.exceptionOrNull() as? TdLibException
-            if (err != null && err.code == 429) {
+            val err = res.exceptionOrNull()
+            if (err is TdLibException && err.code == 429) {
                 val waitSec = parseRetryAfterSeconds(err.message).coerceIn(1, 60)
                 for (remaining in waitSec downTo 1) {
+                    if (isAborted()) {
+                        _floodWaitSeconds.value = 0
+                        return Result.failure(TransferAbortException(isPaused = true, isCancelled = false))
+                    }
                     _floodWaitSeconds.value = remaining
+                    onFloodWaitCountdown?.invoke(remaining)
                     delay(1000L)
                 }
                 _floodWaitSeconds.value = 0
+                attempts++
+            } else if (err != null && isRetryableNetworkError(err)) {
+                if (!waitWithAbortCheck(backoffMs, isAborted)) {
+                    return Result.failure(TransferAbortException(isPaused = true, isCancelled = false))
+                }
+                backoffMs = (backoffMs * 2).coerceAtMost(20_000L)
                 attempts++
             } else {
                 return res
@@ -734,6 +966,29 @@ class TelegramClientManager(
             }
         }
         return deferred.await()
+    }
+
+    private suspend fun waitWithAbortCheck(totalMs: Long, isAborted: () -> Boolean): Boolean {
+        var elapsed = 0L
+        while (elapsed < totalMs) {
+            if (isAborted()) return false
+            delay(200L)
+            elapsed += 200L
+        }
+        return !isAborted()
+    }
+
+    private fun isRetryableNetworkError(err: Throwable): Boolean {
+        if (err is TdLibException) {
+            if (err.code in listOf(408, 429, 500, 502, 503, 504)) return true
+        }
+        val msg = err.message?.lowercase().orEmpty()
+        return msg.contains("timeout") ||
+            msg.contains("network") ||
+            msg.contains("connection") ||
+            msg.contains("reset") ||
+            msg.contains("socket") ||
+            msg.contains("canceled") && err !is TransferAbortException
     }
 
     private fun parseRetryAfterSeconds(message: String): Int {

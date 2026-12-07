@@ -1,11 +1,15 @@
 package com.example
 
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
@@ -43,6 +47,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -57,6 +62,7 @@ import com.example.data.telegram.TelegramAuthState
 import com.example.localization.LocalStrings
 import com.example.localization.stringsFor
 import com.example.ui.MyCloudViewModel
+import com.example.ui.components.CancelTransferConfirmDialog
 import com.example.ui.components.CreateZipDialog
 import com.example.ui.components.DeleteConfirmDialog
 import com.example.ui.components.DuplicateFinderDialog
@@ -112,6 +118,7 @@ fun MyCloudRootApp(viewModel: MyCloudViewModel) {
     val filteredFiles by viewModel.filteredFiles.collectAsStateWithLifecycle()
     val filterState by viewModel.filterState.collectAsStateWithLifecycle()
     val transfers by viewModel.transfers.collectAsStateWithLifecycle()
+    val liveMetrics by viewModel.liveMetrics.collectAsStateWithLifecycle()
     val isAppLocked by viewModel.isAppLocked.collectAsStateWithLifecycle()
     val isSyncing by viewModel.isSyncing.collectAsStateWithLifecycle()
     val bannerMessage by viewModel.bannerMessage.collectAsStateWithLifecycle()
@@ -124,11 +131,33 @@ fun MyCloudRootApp(viewModel: MyCloudViewModel) {
     val zipPreviewState by viewModel.zipPreviewState.collectAsStateWithLifecycle()
     val selectedInfoFile by viewModel.selectedInfoFile.collectAsStateWithLifecycle()
     val pendingDeleteFile by viewModel.pendingDeleteFile.collectAsStateWithLifecycle()
+    val pendingCancelTransfer by viewModel.pendingCancelTransfer.collectAsStateWithLifecycle()
     val duplicateGroups by viewModel.duplicateGroups.collectAsStateWithLifecycle()
 
     var showPinSetupDialog by remember { mutableStateOf(false) }
     var showCreateZipDialog by remember { mutableStateOf(false) }
     var pendingZipName by remember { mutableStateOf("archive.zip") }
+    var pendingNotificationAction by remember { mutableStateOf<(() -> Unit)?>(null) }
+
+    val context = LocalContext.current
+
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { _ ->
+        pendingNotificationAction?.invoke()
+        pendingNotificationAction = null
+    }
+
+    val runWithNotificationPermission: (() -> Unit) -> Unit = { action ->
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            pendingNotificationAction = action
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        } else {
+            action()
+        }
+    }
 
     val multiUploadLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenMultipleDocuments()
@@ -207,7 +236,7 @@ fun MyCloudRootApp(viewModel: MyCloudViewModel) {
                             floatingActionButton = {
                                 if (currentRoute == ROUTE_HOME || currentRoute == ROUTE_FILES) {
                                     FloatingActionButton(
-                                        onClick = { multiUploadLauncher.launch(arrayOf("*/*")) },
+                                        onClick = { runWithNotificationPermission { multiUploadLauncher.launch(arrayOf("*/*")) } },
                                         containerColor = MaterialTheme.colorScheme.primary,
                                         contentColor = MaterialTheme.colorScheme.onPrimary,
                                         modifier = Modifier.testTag("fab_upload")
@@ -283,7 +312,7 @@ fun MyCloudRootApp(viewModel: MyCloudViewModel) {
                                             viewModel.selectCategory(null)
                                             navController.navigate(ROUTE_FILES)
                                         },
-                                        onUploadClick = { multiUploadLauncher.launch(arrayOf("*/*")) },
+                                        onUploadClick = { runWithNotificationPermission { multiUploadLauncher.launch(arrayOf("*/*")) } },
                                         onDestinationSelected = viewModel::setDefaultDestination,
                                         onCategoryClick = { cat ->
                                             viewModel.selectCategory(cat)
@@ -337,10 +366,11 @@ fun MyCloudRootApp(viewModel: MyCloudViewModel) {
                                 composable(ROUTE_TRANSFERS) {
                                     TransfersScreen(
                                         transfers = transfers,
+                                        liveMetrics = liveMetrics,
                                         floodWaitSeconds = floodWaitSeconds,
                                         onPause = viewModel::pauseTransfer,
                                         onResumeOrRetry = viewModel::resumeTransfer,
-                                        onCancel = viewModel::cancelTransfer,
+                                        onRequestCancel = viewModel::requestCancelTransfer,
                                         onClearHistory = viewModel::clearTransferHistory
                                     )
                                 }
@@ -431,6 +461,14 @@ fun MyCloudRootApp(viewModel: MyCloudViewModel) {
                         file = delFile,
                         onConfirm = { viewModel.confirmDelete(delFile) },
                         onDismiss = viewModel::dismissDeleteDialog
+                    )
+                }
+
+                pendingCancelTransfer?.let { cancelTask ->
+                    CancelTransferConfirmDialog(
+                        task = cancelTask,
+                        onConfirm = { viewModel.confirmCancelTransfer(cancelTask) },
+                        onDismiss = viewModel::dismissCancelTransferDialog
                     )
                 }
 

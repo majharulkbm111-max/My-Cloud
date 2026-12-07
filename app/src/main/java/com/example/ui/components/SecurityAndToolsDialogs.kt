@@ -47,6 +47,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.data.local.CloudFileEntity
+import com.example.data.local.TransferTaskEntity
 import com.example.domain.DuplicateGroup
 import com.example.domain.ZipAndFileTools
 import com.example.localization.LocalStrings
@@ -261,6 +262,38 @@ fun DeleteConfirmDialog(
         },
         dismissButton = {
             TextButton(onClick = onDismiss) { Text(s.cancel) }
+        }
+    )
+}
+
+@Composable
+fun CancelTransferConfirmDialog(
+    task: TransferTaskEntity,
+    onConfirm: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val s = LocalStrings.current
+    val displayName = ZipAndFileTools.truncateMiddleKeepingExtension(task.fileName, 36)
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(s.confirmCancelTitle) },
+        text = { Text("$displayName\n\n${s.confirmCancelMessage}") },
+        confirmButton = {
+            Button(
+                onClick = onConfirm,
+                colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                modifier = Modifier.testTag("confirm_cancel_transfer_button")
+            ) {
+                Text(s.cancel)
+            }
+        },
+        dismissButton = {
+            TextButton(
+                onClick = onDismiss,
+                modifier = Modifier.testTag("dismiss_cancel_transfer_button")
+            ) {
+                Text(s.close)
+            }
         }
     )
 }

@@ -8,6 +8,8 @@ import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import androidx.room.Room
 import androidx.room.RoomDatabase
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 import kotlinx.coroutines.flow.Flow
 
 @Dao
@@ -54,6 +56,9 @@ interface TransferTaskDao {
     @Query("SELECT * FROM transfer_tasks ORDER BY createdAtMillis DESC")
     fun observeAllTransfers(): Flow<List<TransferTaskEntity>>
 
+    @Query("SELECT * FROM transfer_tasks ORDER BY createdAtMillis DESC")
+    suspend fun getAllOnce(): List<TransferTaskEntity>
+
     @Query("SELECT * FROM transfer_tasks WHERE id = :id LIMIT 1")
     suspend fun getById(id: String): TransferTaskEntity?
 
@@ -69,7 +74,7 @@ interface TransferTaskDao {
 
 @Database(
     entities = [CloudFileEntity::class, TransferTaskEntity::class],
-    version = 1,
+    version = 2,
     exportSchema = false
 )
 abstract class MyCloudDatabase : RoomDatabase() {
@@ -80,13 +85,25 @@ abstract class MyCloudDatabase : RoomDatabase() {
         @Volatile
         private var INSTANCE: MyCloudDatabase? = null
 
+        private val MIGRATION_1_2 = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE transfer_tasks ADD COLUMN tdFileId INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE transfer_tasks ADD COLUMN remoteFileId TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE transfer_tasks ADD COLUMN partialPath TEXT")
+                db.execSQL("ALTER TABLE transfer_tasks ADD COLUMN completedPartsJson TEXT")
+            }
+        }
+
         fun getInstance(context: Context): MyCloudDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
                     context.applicationContext,
                     MyCloudDatabase::class.java,
                     "mycloud_index.db"
-                ).build().also { INSTANCE = it }
+                )
+                    .addMigrations(MIGRATION_1_2)
+                    .build()
+                    .also { INSTANCE = it }
             }
         }
     }

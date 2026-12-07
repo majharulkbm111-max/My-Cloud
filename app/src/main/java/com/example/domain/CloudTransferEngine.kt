@@ -9,15 +9,22 @@ import com.example.data.local.CloudIndexRepository
 import com.example.data.local.FileCategory
 import com.example.data.local.SplitPartInfo
 import com.example.data.local.TransferDirection
+import com.example.data.local.TransferLiveMetrics
 import com.example.data.local.TransferStatus
 import com.example.data.local.TransferTaskEntity
 import com.example.data.local.UploadDestination
 import com.example.data.prefs.AppPreferencesRepository
 import com.example.data.telegram.TelegramClientManager
+import com.example.data.telegram.TransferAbortException
+import com.example.service.CloudTransferService
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import org.drinkless.tdlib.TdApi
@@ -40,10 +47,61 @@ class CloudTransferEngine(
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val activeJobs = ConcurrentHashMap<String, Job>()
-    private val pausedOrCancelledIds = ConcurrentHashMap.newKeySet<String>()
+    private val pausedIds = ConcurrentHashMap.newKeySet<String>()
+    private val cancelledIds = ConcurrentHashMap.newKeySet<String>()
+    private val abortHandles = ConcurrentHashMap<String, () -> Unit>()
+
+    private val _liveMetrics = MutableStateFlow<Map<String, TransferLiveMetrics>>(emptyMap())
+    val liveMetrics: StateFlow<Map<String, TransferLiveMetrics>> = _liveMetrics.asStateFlow()
+
+    private class SpeedTracker(initialBytes: Long) {
+        private var windowStartMs = System.currentTimeMillis()
+        private var windowStartBytes = initialBytes
+        private var smoothedBps = 0.0
+        private var lastDbFlushMs = 0L
+
+        fun sample(currentBytes: Long, totalBytes: Long): Pair<TransferLiveMetrics, Boolean> {
+            val now = System.currentTimeMillis()
+            val dtMs = now - windowStartMs
+            if (dtMs >= 500L) {
+                val deltaBytes = (currentBytes - windowStartBytes).coerceAtLeast(0L)
+                val instantBps = deltaBytes * 1000.0 / dtMs.toDouble()
+                smoothedBps = if (smoothedBps <= 0.0) instantBps else (smoothedBps * 0.65 + instantBps * 0.35)
+                windowStartMs = now
+                windowStartBytes = currentBytes
+            }
+            val remaining = (totalBytes - currentBytes).coerceAtLeast(0L)
+            val eta = if (smoothedBps > 1024.0) (remaining / smoothedBps).toLong() else -1L
+            val shouldFlushDb = (now - lastDbFlushMs) >= 500L
+            if (shouldFlushDb) lastDbFlushMs = now
+            return TransferLiveMetrics(smoothedBps, eta) to shouldFlushDb
+        }
+    }
+
+    /**
+     * On app restart, recover any transfers that were interrupted while running/queued by marking
+     * them PAUSED while preserving their exact saved byte offset & completed parts in Room.
+     */
+    fun recoverInterruptedTransfers() {
+        scope.launch {
+            val tasks = indexRepo.getAllTransfersOnce()
+            for (t in tasks) {
+                if (t.transferStatus in setOf(TransferStatus.RUNNING, TransferStatus.QUEUED, TransferStatus.FLOOD_WAIT)) {
+                    indexRepo.upsertTransfer(
+                        t.copy(
+                            status = TransferStatus.PAUSED.name,
+                            statusDetail = "Paused (resumable)",
+                            updatedAtMillis = System.currentTimeMillis()
+                        )
+                    )
+                }
+            }
+        }
+    }
 
     fun enqueueUploads(uris: List<Uri>, destination: UploadDestination) {
         scope.launch {
+            CloudTransferService.startForegroundSync(context)
             for (uri in uris) {
                 val meta = resolveUriMetadata(context.contentResolver, uri)
                 val taskId = UUID.randomUUID().toString()
@@ -65,6 +123,7 @@ class CloudTransferEngine(
 
     fun enqueueLocalFileUpload(file: File, mimeType: String, destination: UploadDestination) {
         scope.launch {
+            CloudTransferService.startForegroundSync(context)
             val taskId = UUID.randomUUID().toString()
             val task = TransferTaskEntity(
                 id = taskId,
@@ -83,7 +142,6 @@ class CloudTransferEngine(
 
     fun enqueueDownload(cloudFile: CloudFileEntity, onCompleted: ((File) -> Unit)? = null) {
         scope.launch {
-            // Check if already cached and verified locally
             cloudFile.localPath?.let { existing ->
                 val f = File(existing)
                 if (f.exists() && f.length() > 0L) {
@@ -92,6 +150,7 @@ class CloudTransferEngine(
                 }
             }
 
+            CloudTransferService.startForegroundSync(context)
             val taskId = UUID.randomUUID().toString()
             val parts = if (cloudFile.isSplitArchive) {
                 indexRepo.decodeSplitParts(cloudFile.splitPartsJson)
@@ -109,6 +168,8 @@ class CloudTransferEngine(
                 totalParts = parts.size.coerceAtLeast(1),
                 destination = cloudFile.destination,
                 targetFileId = cloudFile.id,
+                tdFileId = cloudFile.tdFileId,
+                remoteFileId = cloudFile.remoteFileId,
             )
             indexRepo.upsertTransfer(task)
             launchDownloadJob(task, cloudFile, parts, onCompleted)
@@ -116,28 +177,81 @@ class CloudTransferEngine(
     }
 
     fun pauseTransfer(taskId: String) {
-        pausedOrCancelledIds.add(taskId)
-        activeJobs[taskId]?.cancel()
+        pausedIds.add(taskId)
+        cancelledIds.remove(taskId)
+        // Immediately abort active MTProto chunk loop
+        abortHandles.remove(taskId)?.invoke()
+        activeJobs.remove(taskId)?.cancel()
+        clearMetrics(taskId)
+
         scope.launch {
-            indexRepo.getTransferById(taskId)?.let {
-                indexRepo.upsertTransfer(
-                    it.copy(
-                        status = TransferStatus.PAUSED.name,
-                        updatedAtMillis = System.currentTimeMillis()
+            indexRepo.getTransferById(taskId)?.let { current ->
+                if (current.transferStatus !in setOf(TransferStatus.COMPLETED, TransferStatus.CANCELLED)) {
+                    indexRepo.upsertTransfer(
+                        current.copy(
+                            status = TransferStatus.PAUSED.name,
+                            statusDetail = "Paused at ${current.progressPercent}%",
+                            updatedAtMillis = System.currentTimeMillis()
+                        )
                     )
-                )
+                }
+            }
+        }
+    }
+
+    suspend fun pauseAllActive() {
+        val tasks = indexRepo.getAllTransfersOnce()
+        for (t in tasks) {
+            if (t.transferStatus in setOf(TransferStatus.RUNNING, TransferStatus.QUEUED, TransferStatus.FLOOD_WAIT)) {
+                pauseTransfer(t.id)
             }
         }
     }
 
     fun cancelTransfer(taskId: String) {
-        pausedOrCancelledIds.add(taskId)
-        activeJobs[taskId]?.cancel()
+        cancelledIds.add(taskId)
+        pausedIds.remove(taskId)
+        // Immediately abort active MTProto chunk loop
+        abortHandles.remove(taskId)?.invoke()
+        activeJobs.remove(taskId)?.cancel()
+        clearMetrics(taskId)
+
         scope.launch {
-            indexRepo.getTransferById(taskId)?.let {
+            val current = indexRepo.getTransferById(taskId)
+            if (current != null) {
+                // Delete partial downloaded/staged data
+                current.partialPath?.let { path ->
+                    runCatching { File(path).delete() }
+                }
+                if (current.transferDirection == TransferDirection.DOWNLOAD) {
+                    if (current.tdFileId != 0) {
+                        telegramClient.deleteTdFileCache(current.tdFileId)
+                    }
+                    val targetFile = current.targetFileId?.let { indexRepo.getFileById(it) }
+                    if (targetFile != null) {
+                        val downloadsDir = File(context.filesDir, "cloud_downloads")
+                        val candidate = File(downloadsDir, "${targetFile.messageId}_${targetFile.name}")
+                        if (candidate.exists()) candidate.delete()
+                        if (targetFile.isSplitArchive) {
+                            indexRepo.decodeSplitParts(targetFile.splitPartsJson).forEach { part ->
+                                if (part.tdFileId != 0) telegramClient.deleteTdFileCache(part.tdFileId)
+                            }
+                        }
+                    }
+                } else {
+                    val stagingDir = File(context.cacheDir, "upload_staging")
+                    stagingDir.listFiles()?.forEach { f ->
+                        if (f.name.startsWith("${current.id}_")) f.delete()
+                    }
+                }
+
                 indexRepo.upsertTransfer(
-                    it.copy(
+                    current.copy(
+                        transferredBytes = 0L,
                         status = TransferStatus.CANCELLED.name,
+                        statusDetail = "Cancelled & partial data deleted",
+                        partialPath = null,
+                        completedPartsJson = null,
                         updatedAtMillis = System.currentTimeMillis()
                     )
                 )
@@ -146,23 +260,34 @@ class CloudTransferEngine(
     }
 
     fun resumeOrRetryTransfer(task: TransferTaskEntity) {
-        pausedOrCancelledIds.remove(task.id)
+        pausedIds.remove(task.id)
+        cancelledIds.remove(task.id)
         scope.launch {
-            val reset = task.copy(
+            val latest = indexRepo.getTransferById(task.id) ?: task
+            CloudTransferService.startForegroundSync(context)
+            val resumed = latest.copy(
                 status = TransferStatus.QUEUED.name,
                 errorMessage = null,
+                statusDetail = "Resuming from ${latest.progressPercent}%...",
                 updatedAtMillis = System.currentTimeMillis()
             )
-            indexRepo.upsertTransfer(reset)
-            when (task.transferDirection) {
-                TransferDirection.UPLOAD -> launchUploadJob(reset)
+            indexRepo.upsertTransfer(resumed)
+            when (resumed.transferDirection) {
+                TransferDirection.UPLOAD -> launchUploadJob(resumed)
                 TransferDirection.DOWNLOAD -> {
-                    val file = task.targetFileId?.let { indexRepo.getFileById(it) }
+                    val file = resumed.targetFileId?.let { indexRepo.getFileById(it) }
                     if (file != null) {
                         val parts = if (file.isSplitArchive) {
                             indexRepo.decodeSplitParts(file.splitPartsJson)
                         } else emptyList()
-                        launchDownloadJob(reset, file, parts, null)
+                        launchDownloadJob(resumed, file, parts, null)
+                    } else {
+                        indexRepo.upsertTransfer(
+                            resumed.copy(
+                                status = TransferStatus.FAILED.name,
+                                errorMessage = "Indexed file metadata no longer available"
+                            )
+                        )
                     }
                 }
             }
@@ -170,7 +295,8 @@ class CloudTransferEngine(
     }
 
     private fun launchUploadJob(task: TransferTaskEntity, explicitMime: String? = null) {
-        pausedOrCancelledIds.remove(task.id)
+        pausedIds.remove(task.id)
+        cancelledIds.remove(task.id)
         val job = scope.launch {
             var currentTask = task.copy(status = TransferStatus.RUNNING.name)
             indexRepo.upsertTransfer(currentTask)
@@ -185,10 +311,10 @@ class CloudTransferEngine(
 
             val stagingDir = File(context.cacheDir, "upload_staging").apply { mkdirs() }
             val stagedFile = File(stagingDir, "${task.id}_${task.fileName}")
+            val tracker = SpeedTracker(currentTask.transferredBytes)
 
             try {
-                // Copy URI to local staging file while computing SHA-256
-                val sha256 = copyUriToFileAndHash(uri, stagedFile)
+                val sha256 = copyUriToFileAndHash(uri, stagedFile) { pausedIds.contains(task.id) || cancelledIds.contains(task.id) }
                 val actualSize = stagedFile.length()
                 val mime = explicitMime ?: context.contentResolver.getType(uri) ?: "application/octet-stream"
                 val settings = preferences.settingsFlow.first()
@@ -204,25 +330,39 @@ class CloudTransferEngine(
                 val chunkSize = settings.splitChunkSizeBytes.coerceAtLeast(10_000_000L)
 
                 if (actualSize > threshold) {
-                    // Large File Splitter path
                     val totalParts = ((actualSize + chunkSize - 1) / chunkSize).toInt()
+                    val alreadyCompleted = indexRepo.decodeSplitParts(currentTask.completedPartsJson)
+                        .toMutableList()
+                    val completedIndices = alreadyCompleted.map { it.partIndex }.toSet()
+                    var cumulativeBytes = alreadyCompleted.sumOf { it.sizeBytes }
+
                     currentTask = currentTask.copy(
                         totalBytes = actualSize,
+                        transferredBytes = cumulativeBytes,
                         totalParts = totalParts,
-                        statusDetail = "Splitting into $totalParts parts...",
+                        currentPart = (alreadyCompleted.size + 1).coerceAtMost(totalParts),
+                        statusDetail = "Part ${(alreadyCompleted.size + 1).coerceAtMost(totalParts)} / $totalParts",
                         updatedAtMillis = System.currentTimeMillis()
                     )
                     indexRepo.upsertTransfer(currentTask)
 
-                    val uploadedParts = mutableListOf<SplitPartInfo>()
-                    var cumulativeBytes = 0L
-
                     FileInputStream(stagedFile).use { fis ->
                         val buffer = ByteArray(1024 * 1024)
                         for (partIdx in 1..totalParts) {
-                            if (pausedOrCancelledIds.contains(task.id)) {
-                                throw InterruptedException("Paused")
+                            if (pausedIds.contains(task.id) || cancelledIds.contains(task.id)) {
+                                throw TransferAbortException(pausedIds.contains(task.id), cancelledIds.contains(task.id), cumulativeBytes)
                             }
+                            if (partIdx in completedIndices) {
+                                // Skip bytes of parts already uploaded prior to pause
+                                var toSkip = chunkSize
+                                while (toSkip > 0) {
+                                    val skipped = fis.skip(toSkip)
+                                    if (skipped <= 0) break
+                                    toSkip -= skipped
+                                }
+                                continue
+                            }
+
                             val partName = "${task.fileName}.mcpart${partIdx.toString().padStart(3, '0')}"
                             val partFile = File(stagingDir, "${task.id}_$partName")
                             val digest = MessageDigest.getInstance("SHA-256")
@@ -248,26 +388,33 @@ class CloudTransferEngine(
                                 caption = "MYCLOUD_PART:$partIdx/$totalParts|SHA256:$partSha",
                                 sha256 = partSha,
                                 onProgress = { partUploaded, _ ->
-                                    val totalNow = cumulativeBytes + partUploaded
-                                    scope.launch {
-                                        indexRepo.upsertTransfer(
-                                            currentTask.copy(
-                                                transferredBytes = totalNow.coerceAtMost(actualSize),
-                                                currentPart = partIdx,
-                                                totalParts = totalParts,
-                                                statusDetail = "Part $partIdx / $totalParts",
-                                                updatedAtMillis = System.currentTimeMillis()
-                                            )
+                                    val totalNow = (cumulativeBytes + partUploaded).coerceAtMost(actualSize)
+                                    val (metrics, flushDb) = tracker.sample(totalNow, actualSize)
+                                    updateMetrics(task.id, metrics)
+                                    if (flushDb) {
+                                        currentTask = currentTask.copy(
+                                            transferredBytes = totalNow,
+                                            currentPart = partIdx,
+                                            totalParts = totalParts,
+                                            statusDetail = "Part $partIdx / $totalParts",
+                                            updatedAtMillis = System.currentTimeMillis()
                                         )
+                                        scope.launch { indexRepo.upsertTransfer(currentTask) }
                                     }
                                 },
-                                isPausedOrCancelled = { pausedOrCancelledIds.contains(task.id) }
+                                onAbortSignal = { handle -> abortHandles[task.id] = handle },
+                                onStatusDetail = { detail ->
+                                    currentTask = currentTask.copy(statusDetail = detail, updatedAtMillis = System.currentTimeMillis())
+                                    scope.launch { indexRepo.upsertTransfer(currentTask) }
+                                },
+                                isPaused = { pausedIds.contains(task.id) },
+                                isCancelled = { cancelledIds.contains(task.id) }
                             )
                             partFile.delete()
 
                             val sentMsg = msgRes.getOrThrow()
                             val doc = (sentMsg.content as? TdApi.MessageDocument)?.document
-                            uploadedParts.add(
+                            alreadyCompleted.add(
                                 SplitPartInfo(
                                     partIndex = partIdx,
                                     messageId = sentMsg.id,
@@ -279,16 +426,21 @@ class CloudTransferEngine(
                                 )
                             )
                             cumulativeBytes += written
+                            currentTask = currentTask.copy(
+                                transferredBytes = cumulativeBytes,
+                                completedPartsJson = indexRepo.encodeSplitParts(alreadyCompleted),
+                                updatedAtMillis = System.currentTimeMillis()
+                            )
+                            indexRepo.upsertTransfer(currentTask)
                         }
                     }
 
-                    // Upload manifest JSON message
                     val manifestJson = buildSplitManifestJson(
                         name = task.fileName,
                         size = actualSize,
                         mime = mime,
                         sha256 = sha256,
-                        parts = uploadedParts
+                        parts = alreadyCompleted
                     )
                     val manifestFile = File(stagingDir, "${task.fileName}.mcmanifest.json")
                     manifestFile.writeText(manifestJson)
@@ -301,7 +453,9 @@ class CloudTransferEngine(
                         caption = "MYCLOUD_SPLIT_V1:$manifestJson",
                         sha256 = sha256,
                         onProgress = { _, _ -> },
-                        isPausedOrCancelled = { pausedOrCancelledIds.contains(task.id) }
+                        onAbortSignal = { handle -> abortHandles[task.id] = handle },
+                        isPaused = { pausedIds.contains(task.id) },
+                        isCancelled = { cancelledIds.contains(task.id) }
                     ).getOrThrow()
                     manifestFile.delete()
 
@@ -320,31 +474,37 @@ class CloudTransferEngine(
                         remoteFileId = manifestDoc?.document?.remote?.id.orEmpty(),
                         sha256 = sha256,
                         isSplitArchive = true,
-                        splitPartsJson = indexRepo.encodeSplitParts(uploadedParts),
+                        splitPartsJson = indexRepo.encodeSplitParts(alreadyCompleted),
                     )
                     indexRepo.upsertFile(cloudEntity)
                 } else {
-                    // Standard single-file upload
                     val sentMsg = telegramClient.uploadLocalFileAsMessage(
                         chatId = chatId,
                         localFilePath = stagedFile.absolutePath,
                         displayFileName = task.fileName,
                         mimeType = mime,
-                        caption = "MyCloud | SHA256:$sha256",
+                        caption = "",
                         sha256 = sha256,
                         onProgress = { uploaded, total ->
-                            scope.launch {
-                                indexRepo.upsertTransfer(
-                                    currentTask.copy(
-                                        totalBytes = total,
-                                        transferredBytes = uploaded,
-                                        statusDetail = "Uploading...",
-                                        updatedAtMillis = System.currentTimeMillis()
-                                    )
+                            val (metrics, flushDb) = tracker.sample(uploaded, total)
+                            updateMetrics(task.id, metrics)
+                            if (flushDb) {
+                                currentTask = currentTask.copy(
+                                    totalBytes = total,
+                                    transferredBytes = uploaded,
+                                    statusDetail = "Uploading...",
+                                    updatedAtMillis = System.currentTimeMillis()
                                 )
+                                scope.launch { indexRepo.upsertTransfer(currentTask) }
                             }
                         },
-                        isPausedOrCancelled = { pausedOrCancelledIds.contains(task.id) }
+                        onAbortSignal = { handle -> abortHandles[task.id] = handle },
+                        onStatusDetail = { detail ->
+                            currentTask = currentTask.copy(statusDetail = detail, updatedAtMillis = System.currentTimeMillis())
+                            scope.launch { indexRepo.upsertTransfer(currentTask) }
+                        },
+                        isPaused = { pausedIds.contains(task.id) },
+                        isCancelled = { cancelledIds.contains(task.id) }
                     ).getOrThrow()
 
                     val doc = (sentMsg.content as? TdApi.MessageDocument)?.document
@@ -368,6 +528,7 @@ class CloudTransferEngine(
                     indexRepo.upsertFile(cloudEntity)
                 }
 
+                clearMetrics(task.id)
                 indexRepo.upsertTransfer(
                     currentTask.copy(
                         totalBytes = actualSize,
@@ -377,16 +538,13 @@ class CloudTransferEngine(
                         updatedAtMillis = System.currentTimeMillis()
                     )
                 )
-            } catch (e: InterruptedException) {
-                if (indexRepo.getTransferById(task.id)?.transferStatus != TransferStatus.CANCELLED) {
-                    indexRepo.upsertTransfer(
-                        currentTask.copy(
-                            status = TransferStatus.PAUSED.name,
-                            updatedAtMillis = System.currentTimeMillis()
-                        )
-                    )
-                }
+            } catch (_: TransferAbortException) {
+                clearMetrics(task.id)
+                // Pause/Cancel handler already persisted final state
+            } catch (_: CancellationException) {
+                clearMetrics(task.id)
             } catch (e: Exception) {
+                clearMetrics(task.id)
                 indexRepo.upsertTransfer(
                     currentTask.copy(
                         status = TransferStatus.FAILED.name,
@@ -395,8 +553,9 @@ class CloudTransferEngine(
                     )
                 )
             } finally {
-                if (stagedFile.exists()) stagedFile.delete()
+                abortHandles.remove(task.id)
                 activeJobs.remove(task.id)
+                if (stagedFile.exists()) stagedFile.delete()
             }
         }
         activeJobs[task.id] = job
@@ -408,39 +567,61 @@ class CloudTransferEngine(
         parts: List<SplitPartInfo>,
         onCompleted: ((File) -> Unit)?,
     ) {
-        pausedOrCancelledIds.remove(task.id)
+        pausedIds.remove(task.id)
+        cancelledIds.remove(task.id)
         val job = scope.launch {
             var currentTask = task.copy(status = TransferStatus.RUNNING.name)
             indexRepo.upsertTransfer(currentTask)
 
             val downloadsDir = File(context.filesDir, "cloud_downloads").apply { mkdirs() }
             val finalFile = File(downloadsDir, "${cloudFile.messageId}_${cloudFile.name}")
+            val tracker = SpeedTracker(currentTask.transferredBytes)
 
             try {
                 if (cloudFile.isSplitArchive && parts.isNotEmpty()) {
+                    val sortedParts = parts.sortedBy { it.partIndex }
+                    val completedPartFiles = mutableListOf<File>()
                     var cumulativeBytes = 0L
-                    val partLocalFiles = mutableListOf<File>()
 
-                    for ((idx, part) in parts.sortedBy { it.partIndex }.withIndex()) {
-                        if (pausedOrCancelledIds.contains(task.id)) throw InterruptedException("Paused")
+                    for ((idx, part) in sortedParts.withIndex()) {
+                        if (pausedIds.contains(task.id) || cancelledIds.contains(task.id)) {
+                            throw TransferAbortException(pausedIds.contains(task.id), cancelledIds.contains(task.id), cumulativeBytes)
+                        }
 
                         val downloadedPartPath = telegramClient.downloadFileToLocal(
                             tdFileId = part.tdFileId,
+                            remoteFileId = part.remoteFileId,
+                            savedOffsetBytes = 0L,
+                            onFileResolved = { resolvedId, remoteId, partialPath ->
+                                currentTask = currentTask.copy(
+                                    tdFileId = resolvedId,
+                                    remoteFileId = remoteId,
+                                    partialPath = partialPath ?: currentTask.partialPath
+                                )
+                                scope.launch { indexRepo.upsertTransfer(currentTask) }
+                            },
                             onProgress = { partDl, _ ->
-                                val nowBytes = cumulativeBytes + partDl
-                                scope.launch {
-                                    indexRepo.upsertTransfer(
-                                        currentTask.copy(
-                                            transferredBytes = nowBytes.coerceAtMost(cloudFile.size),
-                                            currentPart = idx + 1,
-                                            totalParts = parts.size,
-                                            statusDetail = "Part ${idx + 1} / ${parts.size}",
-                                            updatedAtMillis = System.currentTimeMillis()
-                                        )
+                                val nowBytes = (cumulativeBytes + partDl).coerceAtMost(cloudFile.size)
+                                val (metrics, flushDb) = tracker.sample(nowBytes, cloudFile.size)
+                                updateMetrics(task.id, metrics)
+                                if (flushDb) {
+                                    currentTask = currentTask.copy(
+                                        transferredBytes = nowBytes,
+                                        currentPart = idx + 1,
+                                        totalParts = sortedParts.size,
+                                        statusDetail = "Part ${idx + 1} / ${sortedParts.size}",
+                                        updatedAtMillis = System.currentTimeMillis()
                                     )
+                                    scope.launch { indexRepo.upsertTransfer(currentTask) }
                                 }
                             },
-                            isPausedOrCancelled = { pausedOrCancelledIds.contains(task.id) }
+                            onAbortSignal = { handle -> abortHandles[task.id] = handle },
+                            onStatusDetail = { detail ->
+                                currentTask = currentTask.copy(statusDetail = detail, updatedAtMillis = System.currentTimeMillis())
+                                scope.launch { indexRepo.upsertTransfer(currentTask) }
+                            },
+                            isPaused = { pausedIds.contains(task.id) },
+                            isCancelled = { cancelledIds.contains(task.id) }
                         ).getOrThrow()
 
                         val partFile = File(downloadedPartPath)
@@ -450,20 +631,19 @@ class CloudTransferEngine(
                                 throw IllegalStateException("Checksum mismatch on part ${part.partIndex}")
                             }
                         }
-                        partLocalFiles.add(partFile)
+                        completedPartFiles.add(partFile)
                         cumulativeBytes += part.sizeBytes
                     }
 
-                    // Rejoin all verified parts into finalFile
-                    indexRepo.upsertTransfer(
-                        currentTask.copy(
-                            statusDetail = "Rejoining ${parts.size} parts...",
-                            updatedAtMillis = System.currentTimeMillis()
-                        )
+                    currentTask = currentTask.copy(
+                        statusDetail = "Rejoining ${sortedParts.size} parts...",
+                        updatedAtMillis = System.currentTimeMillis()
                     )
+                    indexRepo.upsertTransfer(currentTask)
+
                     BufferedOutputStream(FileOutputStream(finalFile)).use { bos ->
                         val buffer = ByteArray(1024 * 1024)
-                        for (pf in partLocalFiles) {
+                        for (pf in completedPartFiles) {
                             BufferedInputStream(FileInputStream(pf)).use { bis ->
                                 while (true) {
                                     val r = bis.read(buffer)
@@ -474,14 +654,12 @@ class CloudTransferEngine(
                         }
                     }
 
-                    // Verify full file SHA-256
                     if (cloudFile.sha256.isNotBlank()) {
-                        indexRepo.upsertTransfer(
-                            currentTask.copy(
-                                statusDetail = "Verifying SHA-256...",
-                                updatedAtMillis = System.currentTimeMillis()
-                            )
+                        currentTask = currentTask.copy(
+                            statusDetail = "Verifying SHA-256...",
+                            updatedAtMillis = System.currentTimeMillis()
                         )
+                        indexRepo.upsertTransfer(currentTask)
                         val joinedHash = sha256OfFile(finalFile)
                         if (!joinedHash.equals(cloudFile.sha256, ignoreCase = true)) {
                             finalFile.delete()
@@ -489,26 +667,46 @@ class CloudTransferEngine(
                         }
                     }
                 } else {
+                    val savedOffset = currentTask.transferredBytes
                     val downloadedPath = telegramClient.downloadFileToLocal(
-                        tdFileId = cloudFile.tdFileId,
+                        tdFileId = currentTask.tdFileId.takeIf { it != 0 } ?: cloudFile.tdFileId,
+                        remoteFileId = currentTask.remoteFileId.ifBlank { cloudFile.remoteFileId },
+                        savedOffsetBytes = savedOffset,
+                        onFileResolved = { resolvedId, remoteId, partialPath ->
+                            currentTask = currentTask.copy(
+                                tdFileId = resolvedId,
+                                remoteFileId = remoteId,
+                                partialPath = partialPath ?: currentTask.partialPath
+                            )
+                            scope.launch { indexRepo.upsertTransfer(currentTask) }
+                        },
                         onProgress = { dl, total ->
-                            scope.launch {
-                                indexRepo.upsertTransfer(
-                                    currentTask.copy(
-                                        totalBytes = total,
-                                        transferredBytes = dl,
-                                        statusDetail = "Downloading...",
-                                        updatedAtMillis = System.currentTimeMillis()
-                                    )
+                            val effectiveDl = maxOf(dl, currentTask.transferredBytes).coerceAtMost(total)
+                            val (metrics, flushDb) = tracker.sample(effectiveDl, total)
+                            updateMetrics(task.id, metrics)
+                            if (flushDb) {
+                                currentTask = currentTask.copy(
+                                    totalBytes = total,
+                                    transferredBytes = effectiveDl,
+                                    statusDetail = "Downloading...",
+                                    updatedAtMillis = System.currentTimeMillis()
                                 )
+                                scope.launch { indexRepo.upsertTransfer(currentTask) }
                             }
                         },
-                        isPausedOrCancelled = { pausedOrCancelledIds.contains(task.id) }
+                        onAbortSignal = { handle -> abortHandles[task.id] = handle },
+                        onStatusDetail = { detail ->
+                            currentTask = currentTask.copy(statusDetail = detail, updatedAtMillis = System.currentTimeMillis())
+                            scope.launch { indexRepo.upsertTransfer(currentTask) }
+                        },
+                        isPaused = { pausedIds.contains(task.id) },
+                        isCancelled = { cancelledIds.contains(task.id) }
                     ).getOrThrow()
 
                     File(downloadedPath).copyTo(finalFile, overwrite = true)
                 }
 
+                clearMetrics(task.id)
                 indexRepo.updateLocalPath(cloudFile.id, finalFile.absolutePath)
                 indexRepo.upsertTransfer(
                     currentTask.copy(
@@ -516,20 +714,29 @@ class CloudTransferEngine(
                         transferredBytes = finalFile.length().coerceAtLeast(cloudFile.size),
                         status = TransferStatus.COMPLETED.name,
                         statusDetail = if (cloudFile.isSplitArchive) "Rejoined & SHA-256 verified" else "Downloaded",
+                        partialPath = null,
                         updatedAtMillis = System.currentTimeMillis()
                     )
                 )
                 onCompleted?.invoke(finalFile)
-            } catch (e: InterruptedException) {
-                if (indexRepo.getTransferById(task.id)?.transferStatus != TransferStatus.CANCELLED) {
+            } catch (abort: TransferAbortException) {
+                clearMetrics(task.id)
+                if (abort.isPaused && !abort.isCancelled) {
+                    val savedOffset = maxOf(currentTask.transferredBytes, abort.transferredBytes)
                     indexRepo.upsertTransfer(
                         currentTask.copy(
+                            transferredBytes = savedOffset,
+                            partialPath = abort.partialPath ?: currentTask.partialPath,
                             status = TransferStatus.PAUSED.name,
+                            statusDetail = "Paused at ${((savedOffset.toFloat() / currentTask.totalBytes.coerceAtLeast(1L)) * 100).toInt()}%",
                             updatedAtMillis = System.currentTimeMillis()
                         )
                     )
                 }
+            } catch (_: CancellationException) {
+                clearMetrics(task.id)
             } catch (e: Exception) {
+                clearMetrics(task.id)
                 indexRepo.upsertTransfer(
                     currentTask.copy(
                         status = TransferStatus.FAILED.name,
@@ -538,13 +745,26 @@ class CloudTransferEngine(
                     )
                 )
             } finally {
+                abortHandles.remove(task.id)
                 activeJobs.remove(task.id)
             }
         }
         activeJobs[task.id] = job
     }
 
-    private fun copyUriToFileAndHash(uri: Uri, destFile: File): String {
+    private fun updateMetrics(taskId: String, metrics: TransferLiveMetrics) {
+        _liveMetrics.value = _liveMetrics.value + (taskId to metrics)
+    }
+
+    private fun clearMetrics(taskId: String) {
+        _liveMetrics.value = _liveMetrics.value - taskId
+    }
+
+    private fun copyUriToFileAndHash(
+        uri: Uri,
+        destFile: File,
+        isAborted: () -> Boolean,
+    ): String {
         val digest = MessageDigest.getInstance("SHA-256")
         val input = if (uri.scheme == "file") {
             FileInputStream(File(uri.path!!))
@@ -556,6 +776,7 @@ class CloudTransferEngine(
             FileOutputStream(destFile).use { out ->
                 val buf = ByteArray(256 * 1024)
                 while (true) {
+                    if (isAborted()) throw TransferAbortException(isPaused = true, isCancelled = false)
                     val read = ins.read(buf)
                     if (read == -1) break
                     out.write(buf, 0, read)

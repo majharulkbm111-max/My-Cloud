@@ -2,6 +2,7 @@ package com.example.ui.screens
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -35,13 +36,18 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.unit.dp
 import com.example.data.local.TransferDirection
+import com.example.data.local.TransferLiveMetrics
 import com.example.data.local.TransferStatus
 import com.example.data.local.TransferTaskEntity
 import com.example.domain.ZipAndFileTools
@@ -49,14 +55,16 @@ import com.example.localization.LocalStrings
 import com.example.ui.theme.StatusConnectedGreen
 import com.example.ui.theme.StatusErrorRed
 import com.example.ui.theme.StatusWarningAmber
+import java.util.Locale
 
 @Composable
 fun TransfersScreen(
     transfers: List<TransferTaskEntity>,
+    liveMetrics: Map<String, TransferLiveMetrics>,
     floodWaitSeconds: Int,
     onPause: (String) -> Unit,
     onResumeOrRetry: (TransferTaskEntity) -> Unit,
-    onCancel: (String) -> Unit,
+    onRequestCancel: (TransferTaskEntity) -> Unit,
     onClearHistory: () -> Unit,
 ) {
     val s = LocalStrings.current
@@ -128,9 +136,10 @@ fun TransfersScreen(
             items(active, key = { it.id }) { task ->
                 TransferTaskCard(
                     task = task,
+                    metrics = liveMetrics[task.id],
                     onPause = { onPause(task.id) },
                     onResumeOrRetry = { onResumeOrRetry(task) },
-                    onCancel = { onCancel(task.id) }
+                    onRequestCancel = { onRequestCancel(task) }
                 )
             }
         }
@@ -154,9 +163,10 @@ fun TransfersScreen(
             items(history, key = { it.id }) { task ->
                 TransferTaskCard(
                     task = task,
+                    metrics = null,
                     onPause = {},
                     onResumeOrRetry = { onResumeOrRetry(task) },
-                    onCancel = {}
+                    onRequestCancel = {}
                 )
             }
         }
@@ -166,18 +176,43 @@ fun TransfersScreen(
 @Composable
 private fun TransferTaskCard(
     task: TransferTaskEntity,
+    metrics: TransferLiveMetrics?,
     onPause: () -> Unit,
     onResumeOrRetry: () -> Unit,
-    onCancel: () -> Unit,
+    onRequestCancel: () -> Unit,
 ) {
     val s = LocalStrings.current
     val status = task.transferStatus
     val isUpload = task.transferDirection == TransferDirection.UPLOAD
 
+    val statusLabel = when (status) {
+        TransferStatus.RUNNING, TransferStatus.QUEUED -> if (isUpload) s.statusUploading else s.statusDownloading
+        TransferStatus.PAUSED -> s.statusPaused
+        TransferStatus.FAILED -> s.statusFailed
+        TransferStatus.COMPLETED -> s.statusCompleted
+        TransferStatus.CANCELLED -> s.statusCancelled
+        TransferStatus.FLOOD_WAIT -> s.statusRetrying
+    }
+
+    val statusColor = when (status) {
+        TransferStatus.COMPLETED -> StatusConnectedGreen
+        TransferStatus.FAILED -> StatusErrorRed
+        TransferStatus.FLOOD_WAIT -> StatusWarningAmber
+        TransferStatus.PAUSED -> MaterialTheme.colorScheme.secondary
+        TransferStatus.CANCELLED -> MaterialTheme.colorScheme.onSurfaceVariant
+        TransferStatus.RUNNING, TransferStatus.QUEUED -> MaterialTheme.colorScheme.primary
+    }
+
+    val speedMbPerSec = (metrics?.speedBytesPerSec ?: 0.0) / (1024.0 * 1024.0)
+    val etaSeconds = metrics?.etaSeconds ?: -1L
+    val isActive = status in setOf(TransferStatus.RUNNING, TransferStatus.QUEUED, TransferStatus.FLOOD_WAIT)
+
     Card(
         shape = MaterialTheme.shapes.medium,
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
-        modifier = Modifier.fillMaxWidth()
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("transfer_card_${task.id}")
     ) {
         Column(modifier = Modifier.padding(14.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -185,57 +220,93 @@ private fun TransferTaskCard(
                     imageVector = when (status) {
                         TransferStatus.COMPLETED -> Icons.Rounded.CheckCircle
                         TransferStatus.FAILED -> Icons.Rounded.ErrorOutline
+                        TransferStatus.FLOOD_WAIT -> Icons.Rounded.WarningAmber
                         else -> if (isUpload) Icons.Rounded.CloudUpload else Icons.Rounded.CloudDownload
                     },
-                    contentDescription = null,
-                    tint = when (status) {
-                        TransferStatus.COMPLETED -> StatusConnectedGreen
-                        TransferStatus.FAILED -> StatusErrorRed
-                        else -> MaterialTheme.colorScheme.primary
-                    },
+                    contentDescription = statusLabel,
+                    tint = statusColor,
                     modifier = Modifier.size(26.dp)
                 )
                 Spacer(Modifier.width(12.dp))
                 Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = task.fileName,
+                    MiddleEllipsisFileName(
+                        fileName = task.fileName,
                         style = MaterialTheme.typography.titleSmall,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+                        modifier = Modifier.fillMaxWidth()
                     )
-                    val partBadge = if (task.totalParts > 1) {
-                        " • ${s.uploadingPart} ${task.currentPart}/${task.totalParts}"
-                    } else ""
-                    Text(
-                        text = "${ZipAndFileTools.formatBytes(task.transferredBytes)} / ${ZipAndFileTools.formatBytes(task.totalBytes)}$partBadge",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+                    Spacer(Modifier.height(4.dp))
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Surface(
+                            color = statusColor.copy(alpha = 0.16f),
+                            shape = RoundedCornerShape(6.dp)
+                        ) {
+                            Text(
+                                text = statusLabel,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = statusColor,
+                                modifier = Modifier
+                                    .padding(horizontal = 6.dp, vertical = 2.dp)
+                                    .testTag("transfer_status_${task.id}")
+                            )
+                        }
+                        Text(
+                            text = "${task.progressPercent}%",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        if (task.totalParts > 1) {
+                            Text(
+                                text = "${s.uploadingPart} ${task.currentPart}/${task.totalParts}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
                 }
 
                 when (status) {
-                    TransferStatus.RUNNING, TransferStatus.QUEUED -> {
-                        IconButton(onClick = onPause) {
+                    TransferStatus.RUNNING, TransferStatus.QUEUED, TransferStatus.FLOOD_WAIT -> {
+                        IconButton(
+                            onClick = onPause,
+                            modifier = Modifier.testTag("transfer_pause_${task.id}")
+                        ) {
                             Icon(Icons.Rounded.Pause, contentDescription = s.pause)
                         }
-                        IconButton(onClick = onCancel) {
+                        IconButton(
+                            onClick = onRequestCancel,
+                            modifier = Modifier.testTag("transfer_cancel_${task.id}")
+                        ) {
                             Icon(Icons.Rounded.Close, contentDescription = s.cancel)
                         }
                     }
                     TransferStatus.PAUSED -> {
-                        IconButton(onClick = onResumeOrRetry) {
+                        IconButton(
+                            onClick = onResumeOrRetry,
+                            modifier = Modifier.testTag("transfer_resume_${task.id}")
+                        ) {
                             Icon(Icons.Rounded.PlayArrow, contentDescription = s.resume)
                         }
-                        IconButton(onClick = onCancel) {
+                        IconButton(
+                            onClick = onRequestCancel,
+                            modifier = Modifier.testTag("transfer_cancel_${task.id}")
+                        ) {
                             Icon(Icons.Rounded.Close, contentDescription = s.cancel)
                         }
                     }
                     TransferStatus.FAILED, TransferStatus.CANCELLED -> {
-                        IconButton(onClick = onResumeOrRetry) {
+                        IconButton(
+                            onClick = onResumeOrRetry,
+                            modifier = Modifier.testTag("transfer_retry_${task.id}")
+                        ) {
                             Icon(Icons.Rounded.Refresh, contentDescription = s.retry)
                         }
                     }
-                    TransferStatus.COMPLETED, TransferStatus.FLOOD_WAIT -> Unit
+                    TransferStatus.COMPLETED -> Unit
                 }
             }
 
@@ -250,9 +321,39 @@ private fun TransferTaskCard(
                 )
             }
 
+            Spacer(Modifier.height(8.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "${ZipAndFileTools.formatBytes(task.transferredBytes)} / ${ZipAndFileTools.formatBytes(task.totalBytes)}",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                val rightMetric = when {
+                    isActive -> {
+                        val speedText = String.format(Locale.US, "%.2f MB/s", speedMbPerSec)
+                        val etaText = formatEta(etaSeconds)
+                        if (etaText != null) "$speedText • ${s.etaLabel} $etaText" else speedText
+                    }
+                    status == TransferStatus.PAUSED -> "0.00 MB/s"
+                    else -> ""
+                }
+                if (rightMetric.isNotEmpty()) {
+                    Text(
+                        text = rightMetric,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+
             val detail = task.errorMessage ?: task.statusDetail
             if (detail.isNotBlank()) {
-                Spacer(Modifier.height(6.dp))
+                Spacer(Modifier.height(4.dp))
                 Text(
                     text = detail,
                     style = MaterialTheme.typography.labelSmall,
@@ -260,5 +361,69 @@ private fun TransferTaskCard(
                 )
             }
         }
+    }
+}
+
+@Composable
+private fun MiddleEllipsisFileName(
+    fileName: String,
+    style: TextStyle,
+    modifier: Modifier = Modifier,
+) {
+    val textMeasurer = rememberTextMeasurer()
+    val density = LocalDensity.current
+
+    BoxWithConstraints(modifier = modifier) {
+        val maxWidthPx = with(density) { maxWidth.toPx().toInt().coerceAtLeast(1) }
+        val display = remember(fileName, maxWidthPx, style) {
+            val fullWidth = textMeasurer.measure(fileName, style = style, maxLines = 1).size.width
+            if (fullWidth <= maxWidthPx) {
+                fileName
+            } else {
+                val dotIndex = fileName.lastIndexOf('.')
+                val hasExt = dotIndex > 0 && dotIndex < fileName.length - 1 && (fileName.length - dotIndex) <= 10
+                val ext = if (hasExt) fileName.substring(dotIndex) else ""
+                val base = if (hasExt) fileName.substring(0, dotIndex) else fileName
+
+                var low = 4
+                var high = base.length
+                var best = ZipAndFileTools.truncateMiddleKeepingExtension(fileName, 16)
+                while (low <= high) {
+                    val mid = (low + high) ushr 1
+                    val front = ((mid * 2) / 3).coerceAtLeast(2)
+                    val back = (mid - front).coerceAtLeast(1)
+                    val candidate = if (front + back >= base.length) {
+                        fileName
+                    } else {
+                        "${base.take(front)}...${base.takeLast(back)}$ext"
+                    }
+                    val width = textMeasurer.measure(candidate, style = style, maxLines = 1).size.width
+                    if (width <= maxWidthPx) {
+                        best = candidate
+                        low = mid + 1
+                    } else {
+                        high = mid - 1
+                    }
+                }
+                best
+            }
+        }
+        Text(
+            text = display,
+            style = style,
+            maxLines = 1
+        )
+    }
+}
+
+private fun formatEta(etaSeconds: Long): String? {
+    if (etaSeconds < 0L) return null
+    val hours = etaSeconds / 3600L
+    val mins = (etaSeconds % 3600L) / 60L
+    val secs = etaSeconds % 60L
+    return when {
+        hours > 0L -> String.format(Locale.US, "%d:%02d:%02d", hours, mins, secs)
+        mins > 0L -> String.format(Locale.US, "%02d:%02d", mins, secs)
+        else -> "${secs}s"
     }
 }

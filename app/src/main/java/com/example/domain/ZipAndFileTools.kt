@@ -148,6 +148,19 @@ object ZipAndFileTools {
         }
     }
 
+    fun truncateMiddleKeepingExtension(fileName: String, maxChars: Int = 30): String {
+        if (fileName.length <= maxChars || maxChars < 10) return fileName
+        val dotIndex = fileName.lastIndexOf('.')
+        val hasExt = dotIndex > 0 && dotIndex < fileName.length - 1 && (fileName.length - dotIndex) <= 10
+        val ext = if (hasExt) fileName.substring(dotIndex) else ""
+        val base = if (hasExt) fileName.substring(0, dotIndex) else fileName
+        val budget = (maxChars - ext.length - 3).coerceAtLeast(4)
+        val front = (budget * 2) / 3
+        val back = (budget - front).coerceAtLeast(1)
+        if (base.length <= front + back) return fileName
+        return "${base.take(front)}...${base.takeLast(back)}$ext"
+    }
+
     private fun resolveName(context: Context, uri: Uri): String {
         var name = "item_${System.currentTimeMillis()}"
         context.contentResolver.query(uri, null, null, null, null)?.use { c ->

@@ -41,9 +41,13 @@ class CloudIndexRepository(
 
     suspend fun clearIndex() = fileDao.deleteAll()
 
+    suspend fun getAllTransfersOnce(): List<TransferTaskEntity> = transferDao.getAllOnce()
+
     suspend fun upsertTransfer(task: TransferTaskEntity) = transferDao.upsert(task)
 
     suspend fun getTransferById(id: String): TransferTaskEntity? = transferDao.getById(id)
+
+    suspend fun deleteTransferById(id: String) = transferDao.deleteById(id)
 
     suspend fun clearCompletedTransfers() = transferDao.clearCompletedHistory()
 

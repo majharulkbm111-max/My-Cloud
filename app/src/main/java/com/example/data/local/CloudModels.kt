@@ -63,6 +63,11 @@ data class SplitPartInfo(
     val partFileName: String,
 )
 
+data class TransferLiveMetrics(
+    val speedBytesPerSec: Double = 0.0,
+    val etaSeconds: Long = -1L,
+)
+
 @Entity(tableName = "cloud_files")
 data class CloudFileEntity(
     @PrimaryKey val id: String,
@@ -111,9 +116,16 @@ data class TransferTaskEntity(
     val targetFileId: String? = null,
     val createdAtMillis: Long = System.currentTimeMillis(),
     val updatedAtMillis: Long = System.currentTimeMillis(),
+    val tdFileId: Int = 0,
+    val remoteFileId: String = "",
+    val partialPath: String? = null,
+    val completedPartsJson: String? = null,
 ) {
     val progressFraction: Float
         get() = if (totalBytes <= 0L) 0f else (transferredBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f)
+
+    val progressPercent: Int
+        get() = (progressFraction * 100f).toInt().coerceIn(0, 100)
 
     val transferStatus: TransferStatus
         get() = runCatching { TransferStatus.valueOf(status) }.getOrDefault(TransferStatus.QUEUED)
